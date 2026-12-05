@@ -6,6 +6,11 @@ import {
   creerCommande,
   isDatabaseConfigured,
 } from "@/lib/db";
+import {
+  extractClientIp,
+  reponseTropDeRequetes,
+  verifierRateLimit,
+} from "@/lib/rate-limit";
 import { SITE_URL } from "@/lib/site";
 
 interface CheckoutRequestBody {
@@ -25,6 +30,21 @@ function isValidEmail(value: string): boolean {
 }
 
 export async function POST(request: Request) {
+  // Limitation de debit : 10 tentatives par IP par minute sur ce checkout.
+  // Un parcours normal depasse rarement 1 requete ; au-dela c'est du spam
+  // ou une attaque par bruteforce sur la validation du panier.
+  const ip = extractClientIp(request);
+  const WINDOW = 60;
+  const allowed = await verifierRateLimit({
+    ip,
+    endpoint: "checkout",
+    max: 10,
+    windowSeconds: WINDOW,
+  });
+  if (!allowed) {
+    return reponseTropDeRequetes(WINDOW);
+  }
+
   let body: CheckoutRequestBody;
   try {
     body = await request.json();

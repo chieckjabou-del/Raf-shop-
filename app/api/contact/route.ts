@@ -1,11 +1,31 @@
 import { NextResponse } from "next/server";
 import { isEmailConfigured, sendContactNotification } from "@/lib/email";
+import {
+  extractClientIp,
+  reponseTropDeRequetes,
+  verifierRateLimit,
+} from "@/lib/rate-limit";
 
 function isValidEmail(value: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
 export async function POST(request: Request) {
+  // Limitation stricte : le formulaire de contact est la cible classique
+  // des spammeurs. 3 envois par IP par minute suffisent largement a un
+  // usage legitime.
+  const ip = extractClientIp(request);
+  const WINDOW = 60;
+  const allowed = await verifierRateLimit({
+    ip,
+    endpoint: "contact",
+    max: 3,
+    windowSeconds: WINDOW,
+  });
+  if (!allowed) {
+    return reponseTropDeRequetes(WINDOW);
+  }
+
   let body: { name?: string; email?: string; subject?: string; message?: string };
   try {
     body = await request.json();
