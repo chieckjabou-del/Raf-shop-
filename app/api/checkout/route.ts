@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { resolveCheckoutTotals, type CheckoutLineInput } from "@/lib/checkout";
 import { createMolliePayment, isMolliePaymentConfigured } from "@/lib/payment/mollie";
+import {
+  attacherMolliePayment,
+  creerCommande,
+  isDatabaseConfigured,
+} from "@/lib/db";
 import { SITE_URL } from "@/lib/site";
 
 interface CheckoutRequestBody {
@@ -11,6 +16,7 @@ interface CheckoutRequestBody {
     address: string;
     postalCode: string;
     city: string;
+    phone?: string;
   };
 }
 
@@ -62,26 +68,59 @@ export async function POST(request: Request) {
     });
   }
 
-  const orderRef = `RAF-${Date.now().toString(36).toUpperCase()}`;
+  if (!isDatabaseConfigured()) {
+    console.error("[checkout] DB non configurée alors que Mollie l'est : refus par sécurité.");
+    return NextResponse.json(
+      {
+        error:
+          "La commande ne peut pas être enregistrée (base de données non configurée). Aucun paiement n'a été initié.",
+      },
+      { status: 503 },
+    );
+  }
 
+  // 1) On crée la commande en base AVANT tout contact Mollie. La référence
+  //    retournée (ex. RAF-2026-00001) est celle que le client voit.
+  let commande;
+  try {
+    commande = await creerCommande(customer, totals);
+  } catch (error) {
+    console.error("[checkout] Création commande échouée", error);
+    return NextResponse.json(
+      { error: "La commande n'a pas pu être enregistrée. Réessayez dans un instant." },
+      { status: 500 },
+    );
+  }
+
+  // 2) On crée ensuite le paiement Mollie, puis on l'attache à la commande.
   try {
     const isPubliclyReachable = /^https:\/\//.test(SITE_URL);
     const payment = await createMolliePayment({
       amountCents: totals.totalCents,
-      description: `Commande ${orderRef} — RAF Shop`,
-      redirectUrl: `${SITE_URL}/checkout/confirmation?orderRef=${orderRef}`,
+      description: `Commande ${commande.reference} — RAF Shop`,
+      redirectUrl: `${SITE_URL}/checkout/confirmation?orderRef=${commande.reference}`,
       webhookUrl: isPubliclyReachable ? `${SITE_URL}/api/webhooks/mollie` : undefined,
       metadata: {
-        orderRef,
+        orderRef: commande.reference,
+        commandeId: commande.id,
         email: customer.email,
         lines: totals.lines.map((l) => `${l.slug}x${l.quantity}`).join(","),
       },
     });
 
+    try {
+      await attacherMolliePayment(commande.id, payment.id, payment.checkoutUrl);
+    } catch (error) {
+      // On ne bloque pas le paiement si l'attachement loupe : le webhook
+      // Mollie finira par identifier la commande par mollie_payment_id via
+      // la metadata (le journal tracera l'anomalie).
+      console.error("[checkout] Attachement Mollie en base échoué", error);
+    }
+
     return NextResponse.json({
       status: "redirect",
       checkoutUrl: payment.checkoutUrl,
-      orderRef,
+      orderRef: commande.reference,
     });
   } catch (error) {
     console.error("[checkout] Échec de création du paiement Mollie", error);
